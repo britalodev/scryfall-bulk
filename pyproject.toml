@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "scryfall-bulk"
+version = "0.1.0"
+description = "Cache local dos bulk data do Scryfall (SQLite) servido como MCP para pesquisa e montagem de decks"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "fastmcp>=4.0",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+scryfall-bulk-mcp = "scryfall_bulk.server:main"
+scryfall-bulk-sync = "scryfall_bulk.sync:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/scryfall_bulk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

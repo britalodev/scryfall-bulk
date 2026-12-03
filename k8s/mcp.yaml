@@ -1,0 +1,237 @@
+# Servidor MCP do Scryfall Bulk.
+#
+# O cluster não tem registry de imagens nem Docker local, então o código vai
+# num Secret (tarball base64 — ConfigMap não aceita chaves com "/") e as
+# dependências são instaladas por um initContainer. Quando houver um registry,
+# troque a imagem por `scryfall-bulk-mcp:0.1.0` (veja docker/Dockerfile) e
+# apague o initContainer `install` e o volume `src`.
+#
+# Volume de dados (o snapshot SQLite + os .gz em cache) vive num PVC: é ele
+# que sobrevive a restart do pod e que o CronJob de sync reescreve.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scryfall-bulk
+  namespace: scryfall
+  labels:
+    app: scryfall-bulk
+spec:
+  replicas: 1
+  strategy:
+    # Recreate: o PVC é ReadWriteOnce (local-path, amarrado a um nó), então o
+    # pod antigo precisa ser desmontado antes do novo subir.
+    type: Recreate
+  selector:
+    matchLabels:
+      app: scryfall-bulk
+  template:
+    metadata:
+      labels:
+        app: scryfall-bulk
+      annotations:
+        # Atualizado pelo scripts/deploy.ps1 com o sha256 do tarball do código:
+        # é o que faz o pod reiniciar quando o código muda (o Secret sozinho
+        # não reinicia nada).
+        checksum/source: "0"
+    spec:
+      initContainers:
+        # 1) dependências + código
+        - name: install
+          image: python:3.12-slim-bookworm
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              set -e
+              # O emptyDir sobrevive a reinícios do container: só instala uma vez.
+              if [ ! -x /opt/venv/bin/python ]; then
+                python -m venv /opt/venv
+                /opt/venv/bin/pip install --no-cache-dir \
+                  "fastmcp>=4.0" "httpx>=0.27"
+              fi
+              # O código vem num tarball (o Secret não aceita chaves com "/").
+              base64 -d /srctar/src.b64 > /tmp/src.tar.gz
+              mkdir -p /opt/app
+              tar -xzf /tmp/src.tar.gz -C /opt/app
+              test -f /opt/app/scryfall_bulk/__init__.py
+              test -f /opt/app/scryfall_bulk/server.py
+              /opt/venv/bin/python -c "import fastmcp, httpx; print('deps ok')"
+              echo "instalado"
+          volumeMounts:
+            - name: deps
+              mountPath: /opt
+            - name: srctar
+              mountPath: /srctar
+              readOnly: true
+            - name: pipcache
+              mountPath: /root/.cache/pip
+        # 2) snapshot: baixa o bulk do Scryfall e indexa no PVC.
+        #
+        # O sync é idempotente: se o snapshot do dia já está no disco, ele
+        # não baixa de novo (compara a download_uri de cada bulk file). Então
+        # o custo é pago uma vez, no primeiro start.
+        - name: sync
+          image: python:3.12-slim-bookworm
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              set -e
+              export PYTHONPATH=/opt/app
+              /opt/venv/bin/python -m scryfall_bulk.sync
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: SCYFALL_BULK_HOME
+              value: /data
+            - name: SCYFALL_BULK_DB
+              value: /data/scryfall.sqlite3
+            - name: SCYFALL_BULK_TRANSLATIONS
+              value: pt
+            - name: SCYFALL_BULK_TIMEOUT_S
+              value: "600"
+          volumeMounts:
+            - name: deps
+              mountPath: /opt
+            - name: data
+              mountPath: /data
+      containers:
+        - name: mcp
+          image: python:3.12-slim-bookworm
+          command: ["/opt/venv/bin/python", "-m", "scryfall_bulk.server"]
+          env:
+            - name: PYTHONPATH
+              value: /opt/app
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: MCP_TRANSPORT
+              value: http
+            - name: MCP_HOST
+              value: 0.0.0.0
+            - name: MCP_PORT
+              value: "8000"
+            - name: MCP_PATH
+              value: /mcp
+            - name: MCP_ALLOWED_HOSTS
+              value: "mcp-scryfall.britalodev.com,mcp-scryfall.britalodev.com:*,localhost,localhost:*"
+            - name: MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: scryfall-bulk
+                  key: token
+            - name: SCYFALL_BULK_HOME
+              value: /data
+            - name: SCYFALL_BULK_DB
+              value: /data/scryfall.sqlite3
+            # Revalida sozinho se o snapshot passar de 26 h (o CronJob também).
+            - name: SCYFALL_BULK_AUTOSYNC
+              value: "1"
+            - name: SCYFALL_BULK_MAX_AGE_H
+              value: "26"
+            - name: SCYFALL_BULK_TRANSLATIONS
+              value: pt
+            - name: LOG_LEVEL
+              value: info
+          ports:
+            - name: http
+              containerPort: 8000
+          volumeMounts:
+            - name: deps
+              mountPath: /opt
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+      volumes:
+        - name: deps
+          emptyDir: {}
+        - name: srctar
+          secret:
+            secretName: scryfall-bulk-src
+            items:
+              - key: src.b64
+                path: src.b64
+        - name: pipcache
+          emptyDir: {}
+        # O snapshot (256 MB) + os .gz em cache (497 MB) moram aqui.
+        - name: data
+          persistentVolumeClaim:
+            claimName: scryfall-bulk-data
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scryfall-bulk-data
+  namespace: scryfall
+  labels:
+    app: scryfall-bulk
+spec:
+  accessModes:
+    # ReadWriteOnce: o Deployment usa strategy Recreate, então o volume é
+    # desmontado antes do pod novo subir (sem conflito de montagem).
+    - ReadWriteOnce
+  resources:
+    requests:
+      # Índice SQLite 256 MB + cache .gz 497 MB + folga para o .tmp do sync.
+      storage: 3Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scryfall-bulk
+  namespace: scryfall
+  labels:
+    app: scryfall-bulk
+spec:
+  type: ClusterIP
+  selector:
+    app: scryfall-bulk
+  ports:
+    # Porta 80 por convenção do cluster (mesmo padrão dos outros apps, para
+    # o Ingress poder referenciar `port: {number: 80}`).
+    - name: http
+      port: 80
+      targetPort: http
+---
+# Mesmo padrão dos outros apps do cluster (Traefik, porta 80).
+#
+# ⚠️  O registro DNS `mcp-scryfall.britalodev.com` precisa apontar para o IP
+#     do Traefik (no Cloudflare, um registro CNAME/A para o IP do cluster).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: scryfall-bulk
+  namespace: scryfall
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: mcp-scryfall.britalodev.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: scryfall-bulk
+                port:
+                  number: 80

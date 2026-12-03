@@ -1,0 +1,48 @@
+# ------------------------------------------------------------------ COMPOSE
+# Sobe o servidor MCP do Scryfall Bulk.
+#
+#   docker compose -f docker/docker-compose.yml up -d
+#   docker compose -f docker/docker-compose.yml logs -f scryfall-bulk
+#
+# O endpoint MCP fica em http://localhost:8000/mcp
+#
+# ⚠️  O token precisa ser o mesmo dos dois lados. Copie .env.example para .env
+#     e troque MCP_TOKEN antes de subir.
+
+services:
+  scryfall-bulk:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: scryfall-bulk
+    restart: unless-stopped
+    environment:
+      MCP_TOKEN: ${MCP_TOKEN:?defina MCP_TOKEN no .env}
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8000"
+      MCP_PATH: /mcp
+      MCP_ALLOWED_HOSTS: "localhost,localhost:*,127.0.0.1,127.0.0.1:*"
+      SCYFALL_BULK_HOME: /data
+      SCYFALL_BULK_DB: /data/scryfall.sqlite3
+      # Revalida sozinho quando o snapshot passa de 26 h.
+      SCYFALL_BULK_AUTOSYNC: "1"
+      SCYFALL_BULK_MAX_AGE_H: "26"
+      # Traduções PT (nome em português). Vazio = não baixa os 389 MB do
+      # all_cards e a busca em português deixa de funcionar.
+      SCYFALL_BULK_TRANSLATIONS: pt
+      LOG_LEVEL: info
+    ports:
+      - "8000:8000"
+    volumes:
+      # O snapshot (256 MB) + os .gz em cache (497 MB) moram aqui.
+      - scryfall-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  scryfall-data:

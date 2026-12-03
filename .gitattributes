@@ -1,0 +1,17 @@
+# Normaliza fim de linha: LF no repositorio, para o codigo rodar no Linux/k8s.
+* text=auto eol=lf
+
+# Scripts de shell exigem LF (o bash quebra com CRLF no shebang).
+*.sh text eol=lf
+
+# Manifests k8s: o initContainer roda `sh -ec` com esses blocos de comando.
+# CRLF aqui vira `\r` no shell e o pod morre com "not found".
+*.yaml text eol=lf
+*.yml text eol=lf
+
+# Docker/Compose: idem.
+Dockerfile text eol=lf
+*.yml text eol=lf
+
+# PowerShell: CRLF e o padrao no Windows.
+*.ps1 text eol=crlf

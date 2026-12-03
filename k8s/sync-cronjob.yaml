@@ -1,0 +1,101 @@
+# Sync diário do snapshot do Scryfall.
+#
+# O Scryfall publica um snapshot novo por dia. O servidor MCP revalida sozinho
+# quando o índice passa de 26 h, mas um CronJob é mais previsível: o dia
+# começa com o índice já fresco, sem depender de alguém perguntar uma carta.
+#
+# O sync é idempotente (compara a download_uri de cada bulk file) e tem trava
+# de arquivo: se o autosync do servidor estiver rodando na mesma hora, este
+# sai sem mexer em nada.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: scryfall-bulk-sync
+  namespace: scryfall
+  labels:
+    app: scryfall-bulk
+spec:
+  schedule: "17 5 * * *"   # 05:17 UTC — depois da virada do dia do Scryfall
+  timeZone: "America/Sao_Paulo"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: scryfall-bulk
+        spec:
+          restartPolicy: OnFailure
+          initContainers:
+            # O CronJob não compartilha o emptyDir do Deployment, então instala
+            # as dependências do zero a cada execução (~20 s).
+            - name: install
+              image: python:3.12-slim-bookworm
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+                  set -e
+                  if [ ! -x /opt/venv/bin/python ]; then
+                    python -m venv /opt/venv
+                    /opt/venv/bin/pip install --no-cache-dir \
+                      "fastmcp>=4.0" "httpx>=0.27"
+                  fi
+                  base64 -d /srctar/src.b64 > /tmp/src.tar.gz
+                  mkdir -p /opt/app
+                  tar -xzf /tmp/src.tar.gz -C /opt/app
+                  test -f /opt/app/scryfall_bulk/sync.py
+                  echo "instalado"
+              volumeMounts:
+                - name: deps
+                  mountPath: /opt
+                - name: srctar
+                  mountPath: /srctar
+                  readOnly: true
+                - name: pipcache
+                  mountPath: /root/.cache/pip
+          containers:
+            - name: sync
+              image: python:3.12-slim-bookworm
+              command: ["/opt/venv/bin/python", "-m", "scryfall_bulk.sync"]
+              env:
+                - name: PYTHONPATH
+                  value: /opt/app
+                - name: PYTHONUNBUFFERED
+                  value: "1"
+                - name: SCYFALL_BULK_HOME
+                  value: /data
+                - name: SCYFALL_BULK_DB
+                  value: /data/scryfall.sqlite3
+                - name: SCYFALL_BULK_TRANSLATIONS
+                  value: pt
+                - name: SCYFALL_BULK_TIMEOUT_S
+                  value: "600"
+              volumeMounts:
+                - name: deps
+                  mountPath: /opt
+                - name: data
+                  mountPath: /data
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+                limits:
+                  cpu: "2"
+                  memory: 2Gi
+          volumes:
+            - name: deps
+              emptyDir: {}
+            - name: srctar
+              secret:
+                secretName: scryfall-bulk-src
+                items:
+                  - key: src.b64
+                    path: src.b64
+            - name: pipcache
+              emptyDir: {}
+            - name: data
+              persistentVolumeClaim:
+                claimName: scryfall-bulk-data
