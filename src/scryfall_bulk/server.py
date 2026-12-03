@@ -186,7 +186,15 @@ async def healthz(request) -> JSONResponse:
     """Health check do servidor — sem autenticação (usado pelos probes do k8s)."""
     cfg = default_settings()
     store = _state.get("store")
-    snap = store.stats() if store is not None else {"rows": None}
+    snap: dict[str, Any] = {"rows": None}
+    if store is not None:
+        snap = store.stats()
+    else:
+        # Abre o índice (read-only) para o healthz mostrar a cobertura real.
+        try:
+            snap = _store(cfg).stats()
+        except Exception:  # noqa: BLE001 - o healthz nunca deve derrubar o pod
+            pass
     return JSONResponse(
         {
             "status": "ok",

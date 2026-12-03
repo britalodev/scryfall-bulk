@@ -111,7 +111,7 @@ spec:
             - name: MCP_PATH
               value: /mcp
             - name: MCP_ALLOWED_HOSTS
-              value: "mcp-scryfall.britalodev.com,mcp-scryfall.britalodev.com:*,localhost,localhost:*"
+              value: "mcp-scryfall.britalodev.com,mcp-scryfall.britalodev.com:*,localhost,localhost:*,127.0.0.1,127.0.0.1:*"
             - name: MCP_TOKEN
               valueFrom:
                 secretKeyRef:
